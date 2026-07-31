@@ -293,11 +293,14 @@ class CoderCLI:
             content_started = False
 
             for chunk in chunks:
-                delta = chunk.get("choices", [{}])[0].get("delta", {})
-
-                # 收集 token 用量
+                # 收集 token 用量（usage 可能在单独的 chunk 中，choices 为空）
                 if "usage" in chunk:
                     usage_info = chunk["usage"]
+
+                choices = chunk.get("choices", [])
+                if not choices:
+                    continue
+                delta = choices[0].get("delta", {})
 
                 # 文本内容
                 if "content" in delta and delta["content"]:
@@ -448,9 +451,12 @@ class CoderCLI:
 
         try:
             for chunk in self.llm.chat_stream("", self.history + continuation_msgs, tools=TOOL_DEFINITIONS):
-                delta = chunk.get("choices", [{}])[0].get("delta", {})
                 if "usage" in chunk:
                     usage_info = chunk["usage"]
+                choices = chunk.get("choices", [])
+                if not choices:
+                    continue
+                delta = choices[0].get("delta", {})
                 if "content" in delta and delta["content"]:
                     if not content_started:
                         console.print()
