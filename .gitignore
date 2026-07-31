@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+.deps_installed
+.ish-coder/
+*.egg-info/
+dist/
+build/
