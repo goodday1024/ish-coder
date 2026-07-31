@@ -246,7 +246,16 @@ class CoderCLI:
         cmd = COMMANDS.get(cmd_name)
         if not cmd:
             return f"[red]未知命令: /{cmd_name}[/red]\n输入 /help 查看可用命令"
+
         result = cmd["func"](args, self.config)
+
+        # 配置修改类命令执行后重新加载
+        CONFIG_CMDS = {"model", "api-key", "api-base", "temperature", "temp",
+                       "max-tokens", "system-prompt", "preferences", "prefs", "provider"}
+        if cmd_name in CONFIG_CMDS:
+            self.config = load_config()
+            self.llm = LLMClient(self.config)
+
         if cmd_name in ("clear",):
             self.history = []
             return "__CLEAR__"
