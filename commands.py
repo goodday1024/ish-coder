@@ -4,7 +4,7 @@
 
 from config import (
     load_config, save_config, update_model_config, update_preferences,
-    PRESET_MODELS, CONFIG_DIR, SESSIONS_DIR, Config,
+    PRESET_MODELS, Config,
 )
 from llm import LLMClient
 from session import SessionManager, list_sessions
