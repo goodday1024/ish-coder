@@ -36,6 +36,8 @@ class LLMClient:
             "top_p": m.top_p,
             "stream": stream,
         }
+        if stream:
+            body["stream_options"] = {"include_usage": True}
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"

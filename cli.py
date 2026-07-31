@@ -1,13 +1,13 @@
 """
 CLI 界面模块 - 基于 Rich + prompt_toolkit 的终端交互界面
-复刻 Claude Code / Codex CLI 风格
+复刻 Claude Code 风格：流式输出、Token 用量统计、智能卡片
 """
 
 import json
 import os
 import re
 import sys
-import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -22,6 +22,8 @@ from rich.layout import Layout
 from rich.spinner import Spinner
 from rich.columns import Columns
 from rich import box
+from rich.rule import Rule
+from rich.tree import Tree
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.history import FileHistory
@@ -30,13 +32,12 @@ from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.styles import Style
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.formatted_text import HTML
-from prompt_toolkit.lexers import PygmentsLexer
 from prompt_toolkit.shortcuts import clear as pt_clear
 
 from config import load_config, save_config, update_model_config, Config, CONFIG_DIR
 from llm import LLMClient
 from tools import TOOL_DEFINITIONS, execute_tool
-from commands import COMMANDS, cmd_clear, cmd_exit
+from commands import COMMANDS
 from session import SessionManager, list_sessions
 
 
@@ -46,18 +47,38 @@ session_manager = SessionManager()
 # ─── 样式 ──────────────────────────────────────────────────────
 
 CLI_STYLE = Style.from_dict({
-    "prompt": "#00ff87 bold",
+    "prompt": "#00d4aa bold",
     "input": "#ffffff",
     "thinking": "#888888 italic",
     "tool": "#ffaa00",
     "error": "#ff4444",
-    "success": "#00ff87",
+    "success": "#00d4aa",
     "info": "#4488ff",
     "separator": "#444444",
     "user": "#4488ff bold",
-    "assistant": "#00ff87 bold",
+    "assistant": "#00d4aa bold",
     "header": "#ffaa00 bold",
+    "token": "#666666",
+    "dim": "#666666",
 })
+
+# ─── 工具图标映射 ──────────────────────────────────────────────
+
+TOOL_ICONS = {
+    "read_file": "📖",
+    "write_file": "✏️",
+    "list_dir": "📁",
+    "run_shell": "⚡",
+    "search_files": "🔍",
+}
+
+TOOL_LABELS = {
+    "read_file": "Read",
+    "write_file": "Write",
+    "list_dir": "List",
+    "run_shell": "Bash",
+    "search_files": "Grep",
+}
 
 
 # ─── 命令补全器 ────────────────────────────────────────────────
@@ -69,11 +90,6 @@ class CommandCompleter(Completer):
         text = document.text_before_cursor
         if text.startswith("/"):
             for cmd_name, cmd_info in sorted(COMMANDS.items()):
-                if cmd_name.startswith(text[1:]) and cmd_name == list(COMMANDS.keys())[
-                    list(COMMANDS.keys()).index(cmd_name)
-                ]:
-                    # 简化处理：只补全主命令名
-                    pass
                 if cmd_name.startswith(text[1:]):
                     yield Completion(
                         cmd_name,
@@ -83,35 +99,32 @@ class CommandCompleter(Completer):
                     )
 
 
-# ─── 渲染辅助 ──────────────────────────────────────────────────
+# ─── Token 格式化 ──────────────────────────────────────────────
 
-def render_markdown(text: str) -> str:
-    """渲染 Markdown 文本为 Rich 可渲染的格式"""
-    return Markdown(text, code_theme="monokai", inline_code_theme="monokai")
-
-
-def render_code_block(code: str, language: str = "") -> str:
-    """渲染代码块"""
-    lang = language or guess_language(code)
-    return Syntax(code, lang or "text", theme="monokai", line_numbers=True)
+def format_tokens(count: int) -> str:
+    """格式化 token 数量"""
+    if count >= 1000:
+        return f"{count/1000:.1f}k"
+    return str(count)
 
 
-def guess_language(code: str) -> Optional[str]:
-    """尝试猜测代码语言"""
-    first_line = code.strip().split("\n")[0].lower() if code.strip() else ""
-    if "python" in first_line or "import " in code[:20] or "def " in code[:50]:
-        return "python"
-    if "function" in first_line or "const " in code[:50] or "let " in code[:50]:
-        return "javascript"
-    if "package " in code[:50] or "import (" in code[:100]:
-        return "go"
-    if "use std::" in code[:50] or "fn " in code[:50]:
-        return "rust"
-    if "#include" in code[:50]:
-        return "cpp"
-    if "<html" in code[:50].lower():
-        return "html"
-    return None
+def format_cost(input_tokens: int, output_tokens: int, model: str) -> str:
+    """估算费用（基于常见模型定价）"""
+    # 粗略定价（每百万 token）
+    pricing = {
+        "gpt-4o": (2.50, 10.00),
+        "gpt-4o-mini": (0.15, 0.60),
+        "gpt-4-turbo": (10.00, 30.00),
+        "claude-sonnet-4": (3.00, 15.00),
+        "claude-opus-4": (15.00, 75.00),
+        "deepseek-chat": (0.14, 0.28),
+        "deepseek-reasoner": (0.55, 2.19),
+    }
+    price_in, price_out = pricing.get(model, (0, 0))
+    cost = (input_tokens / 1_000_000) * price_in + (output_tokens / 1_000_000) * price_out
+    if cost < 0.01:
+        return "<$0.01"
+    return f"${cost:.2f}"
 
 
 # ─── 主界面类 ──────────────────────────────────────────────────
@@ -122,12 +135,12 @@ class CoderCLI:
     def __init__(self):
         self.config = load_config()
         self.llm = LLMClient(self.config)
-        self.history: list = []          # 对话历史 [{role, content}]
+        self.history: list = []
         self.current_session_id: Optional[str] = None
         self.running = True
-        self.tool_confirmations: dict = {}  # 待确认的工具调用
+        self.total_input_tokens = 0
+        self.total_output_tokens = 0
 
-        # 初始化 prompt_toolkit session
         prompt_history_file = CONFIG_DIR / ".input_history"
         prompt_history_file.parent.mkdir(parents=True, exist_ok=True)
         prompt_history_file.touch(exist_ok=True)
@@ -137,7 +150,6 @@ class CoderCLI:
             auto_suggest=AutoSuggestFromHistory(),
             completer=CommandCompleter(),
             style=CLI_STYLE,
-            lexer=None,
             key_bindings=self._create_key_bindings(),
         )
 
@@ -146,38 +158,30 @@ class CoderCLI:
 
         @kb.add("c-c")
         def _(event):
-            """Ctrl+C 中断"""
             console.print("\n[dim]按 Ctrl+D 或输入 /exit 退出[/dim]")
 
         @kb.add("c-d")
         def _(event):
-            """Ctrl+D 退出"""
             event.app.exit(result="__EXIT__")
 
         @kb.add("escape", "enter")
         def _(event):
-            """Alt+Enter 插入换行"""
             event.app.current_buffer.insert_text("\n")
 
         return kb
 
-    # ─── 启动 ──────────────────────────────────────────────────
+    # ─── 启动 / 关闭 ────────────────────────────────────────────
 
     def start(self):
-        """启动 CLI"""
         self._show_welcome()
-
         while self.running:
             try:
                 user_input = self._get_input()
                 if user_input is None:
                     break
-
                 user_input = user_input.strip()
                 if not user_input:
                     continue
-
-                # 处理 / 命令
                 if user_input.startswith("/"):
                     result = self._handle_command(user_input)
                     if result == "__EXIT__":
@@ -188,103 +192,70 @@ class CoderCLI:
                     elif result:
                         console.print(result)
                     continue
-
-                # 普通对话
                 self._handle_chat(user_input)
-
             except KeyboardInterrupt:
                 console.print("\n[yellow]按 Ctrl+C 再次中断，或输入 /exit 退出[/yellow]")
             except EOFError:
                 self.running = False
                 break
-
         self._shutdown()
 
     def _shutdown(self):
-        """关闭时保存"""
         if self.history and self.current_session_id:
-            session_manager.save_messages(
-                self.current_session_id, self.history, self.config
-            )
+            session_manager.save_messages(self.current_session_id, self.history, self.config)
         save_config(self.config)
         console.print("\n[dim]再见![/dim]")
 
     # ─── 欢迎界面 ──────────────────────────────────────────────
 
     def _show_welcome(self):
-        """显示欢迎界面"""
         m = self.config.model
         console.clear()
-
-        # 用 Panel 包裹的 Logo
         logo = Text()
-        logo.append("◆ iSH-Coder", style="bold #00ff87")
-        logo.append(f"  v1.0.0\n", style="dim")
+        logo.append("◆ iSH-Coder", style="bold #00d4aa")
+        logo.append("  v1.1.0\n", style="dim")
         logo.append(f"模型: {m.provider}/{m.model}", style="dim")
         if m.api_key:
             logo.append(f"  |  API: {m.api_base}", style="dim")
-        logo.append(f"\n\n输入消息或 /help 查看命令", style="italic")
-
-        panel = Panel(
-            logo,
-            title="iSH-Coder",
-            border_style="bright_cyan",
-            box=box.ROUNDED,
-            padding=(1, 2),
-        )
+        logo.append("\n\n输入消息或 /help 查看命令", style="italic")
+        panel = Panel(logo, title="iSH-Coder", border_style="bright_cyan", box=box.ROUNDED, padding=(1, 2))
         console.print(panel)
         console.print()
 
     # ─── 输入处理 ──────────────────────────────────────────────
 
     def _get_input(self) -> Optional[str]:
-        """获取用户输入"""
         cwd = os.getcwd()
         home = str(Path.home())
         if cwd.startswith(home):
             cwd = "~" + cwd[len(home):]
         if len(cwd) > 40:
             cwd = "..." + cwd[-37:]
-
         prompt_html = HTML(f'<prompt>{cwd}</prompt> <assistant>❯</assistant> ')
-
         try:
-            result = self.pt_session.prompt(prompt_html)
-            return result
+            return self.pt_session.prompt(prompt_html)
         except (EOFError, KeyboardInterrupt):
             return None
 
     # ─── 命令处理 ──────────────────────────────────────────────
 
     def _handle_command(self, raw: str) -> Optional[str]:
-        """处理 / 命令"""
         parts = raw.split(maxsplit=1)
-        cmd_name = parts[0][1:]  # 去掉 /
+        cmd_name = parts[0][1:]
         args = parts[1] if len(parts) > 1 else ""
-
         cmd = COMMANDS.get(cmd_name)
         if not cmd:
             return f"[red]未知命令: /{cmd_name}[/red]\n输入 /help 查看可用命令"
-
         result = cmd["func"](args, self.config)
-
-        # 处理特殊命令
         if cmd_name in ("clear",):
             self.history = []
             return "__CLEAR__"
-
         if cmd_name in ("exit", "quit"):
             return "__EXIT__"
-
         if cmd_name == "save":
-            # 立即保存当前历史
             self.current_session_id = result.split(": ")[-1].strip() if ": " in result else result
-            session_manager.save_messages(
-                self.current_session_id, self.history, self.config,
-                name=args.strip() or None
-            )
+            session_manager.save_messages(self.current_session_id, self.history, self.config, name=args.strip() or None)
             return result
-
         if cmd_name == "load":
             session_id = args.strip()
             if session_id:
@@ -292,7 +263,6 @@ class CoderCLI:
                 if session:
                     self.history = session.get("messages", [])
                     self.current_session_id = session_id
-                    # 恢复配置
                     snap = session.get("config_snapshot", {})
                     if snap.get("model"):
                         update_model_config(model=snap["model"])
@@ -301,66 +271,50 @@ class CoderCLI:
                     self.config = load_config()
                     self.llm = LLMClient(self.config)
             return result
-
         return result
 
-    # ─── 对话处理 ──────────────────────────────────────────────
+    # ═══════════════════════════════════════════════════════════════
+    #  对话处理（核心）
+    # ═══════════════════════════════════════════════════════════════
 
     def _handle_chat(self, user_input: str):
         """处理普通对话"""
-        # 显示用户输入
         console.print()
-        user_text = Panel(
-            Text(user_input, style="bold"),
-            title="You",
-            title_align="left",
-            border_style="blue",
-            box=box.ROUNDED,
-            padding=(0, 1),
-        )
-        console.print(user_text)
-
-        # 添加用户消息
+        self._show_user_message(user_input)
         self.history.append({"role": "user", "content": user_input})
 
-        # 流式获取回复
         full_response = ""
         tool_calls_buffer: list = []
-        current_tool_call: dict = {"id": "", "name": "", "arguments": ""}
+        usage_info: dict = {}
 
         try:
-            console.print()
-            console.print("[dim]⏳ 思考中...[/dim]", end="\r")
-
-            chunks = self.llm.chat_stream(
-                user_input, self.history[:-1],
-                tools=TOOL_DEFINITIONS
-            )
-
+            # 流式获取回复
+            chunks = self.llm.chat_stream(user_input, self.history[:-1], tools=TOOL_DEFINITIONS)
             content_started = False
 
             for chunk in chunks:
                 delta = chunk.get("choices", [{}])[0].get("delta", {})
 
-                # 处理文本内容
+                # 收集 token 用量
+                if "usage" in chunk:
+                    usage_info = chunk["usage"]
+
+                # 文本内容
                 if "content" in delta and delta["content"]:
                     if not content_started:
-                        console.print(" " * 30, end="\r")  # 清除"思考中"
+                        console.print(" " * 30, end="\r")
                         console.print()
                         content_started = True
                     content = delta["content"]
                     full_response += content
-                    # 实时打印
                     console.print(content, end="", style="white", highlight=False)
 
-                # 处理工具调用
+                # 工具调用
                 if "tool_calls" in delta:
                     for tc in delta["tool_calls"]:
                         idx = tc.get("index", 0)
-                        # 确保 buffer 足够
                         while len(tool_calls_buffer) <= idx:
                             tool_calls_buffer.append({"id": "", "name": "", "arguments": ""})
-
                         if "id" in tc and tc["id"]:
                             tool_calls_buffer[idx]["id"] = tc["id"]
                         if "function" in tc:
@@ -372,11 +326,14 @@ class CoderCLI:
             if content_started:
                 console.print()
 
+            # 显示 token 用量
+            if usage_info:
+                self._show_token_usage(usage_info)
+
             # 处理工具调用
             if tool_calls_buffer:
-                self._execute_tools(tool_calls_buffer, full_response)
+                self._execute_tools_claude_style(tool_calls_buffer, full_response)
 
-            # 保存助手消息
             if full_response:
                 self.history.append({"role": "assistant", "content": full_response})
             console.print()
@@ -385,38 +342,65 @@ class CoderCLI:
             console.print(f"\n[red]错误: {e}[/red]")
             console.print()
 
-    def _execute_tools(self, tool_calls: list, assistant_content: str):
-        """执行工具调用并继续对话"""
-        # 检查是否需要确认
+    # ═══════════════════════════════════════════════════════════════
+    #  用户消息卡片
+    # ═══════════════════════════════════════════════════════════════
+
+    def _show_user_message(self, text: str):
+        """显示用户消息"""
+        msg = Panel(
+            Text(text, style="bold white"),
+            title="You",
+            title_align="left",
+            border_style="#4488ff",
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
+        console.print(msg)
+
+    # ═══════════════════════════════════════════════════════════════
+    #  Token 用量显示（Claude Code 风格）
+    # ═══════════════════════════════════════════════════════════════
+
+    def _show_token_usage(self, usage: dict):
+        """显示 token 用量统计"""
+        input_tokens = usage.get("prompt_tokens", 0)
+        output_tokens = usage.get("completion_tokens", 0)
+        total = usage.get("total_tokens", input_tokens + output_tokens)
+
+        self.total_input_tokens += input_tokens
+        self.total_output_tokens += output_tokens
+
+        model = self.config.model.model
+        cost = format_cost(input_tokens, output_tokens, model)
+
+        parts = []
+        if input_tokens:
+            parts.append(f"Input: {format_tokens(input_tokens)}")
+        if output_tokens:
+            parts.append(f"Output: {format_tokens(output_tokens)}")
+        if total:
+            parts.append(f"Total: {format_tokens(total)}")
+        if cost != "$0.00":
+            parts.append(cost)
+
+        line = "  " + "  ·  ".join(parts) + "  "
+        console.print(Rule(line, style="dim", align="left", characters="─"))
+
+    # ═══════════════════════════════════════════════════════════════
+    #  工具调用智能卡片（Claude Code 风格）
+    # ═══════════════════════════════════════════════════════════════
+
+    def _execute_tools_claude_style(self, tool_calls: list, assistant_content: str):
+        """以 Claude Code 风格的卡片展示工具调用和结果"""
+
+        # 确认
         if not self.config.preferences.auto_approve_tools:
-            for tc in tool_calls:
-                if tc["name"]:
-                    console.print()
-                    console.print(
-                        f"[yellow]⚡ 工具调用: {tc['name']}[/yellow]",
-                        highlight=False,
-                    )
-                    try:
-                        args = json.loads(tc["arguments"]) if tc["arguments"] else {}
-                        args_preview = json.dumps(args, ensure_ascii=False, indent=2)
-                        if len(args_preview) > 300:
-                            args_preview = args_preview[:300] + "..."
-                        console.print(f"[dim]{args_preview}[/dim]")
-                    except json.JSONDecodeError:
-                        console.print(f"[dim]{tc['arguments'][:200]}[/dim]")
+            if not self._confirm_tools(tool_calls):
+                return
 
-                    console.print("[yellow]执行? [Y/n][/yellow] ", end="")
-                    try:
-                        confirm = input().strip().lower()
-                    except (EOFError, KeyboardInterrupt):
-                        confirm = "n"
-                    if confirm and confirm != "y" and confirm != "yes":
-                        console.print("[dim]已取消[/dim]")
-                        return
-
-        # 执行工具
         tool_results = []
-        for tc in tool_calls:
+        for i, tc in enumerate(tool_calls):
             if not tc["name"]:
                 continue
             try:
@@ -424,26 +408,17 @@ class CoderCLI:
             except json.JSONDecodeError:
                 args = {}
 
-            console.print(f"[dim]执行: {tc['name']}...[/dim]", end="\r")
-            result = execute_tool(tc["name"], args)
-            console.print(" " * 30, end="\r")
+            # ── 显示工具调用卡片 ──
+            self._show_tool_call_card(tc["name"], args)
+            console.print()
 
-            # 显示结果摘要
-            if result.get("success"):
-                if tc["name"] == "read_file":
-                    console.print(f"[dim]读取 {result.get('total_lines', 0)} 行[/dim]")
-                elif tc["name"] == "write_file":
-                    console.print(f"[dim]写入 {result.get('filepath', '')}[/dim]")
-                elif tc["name"] == "run_shell":
-                    output = result.get("stdout", "")[:100]
-                    if output:
-                        console.print(f"[dim]{output}[/dim]")
-                elif tc["name"] == "list_dir":
-                    console.print(f"[dim]{result.get('count', 0)} 个条目[/dim]")
-                elif tc["name"] == "search_files":
-                    console.print(f"[dim]找到 {result.get('count', 0)} 个匹配[/dim]")
-            else:
-                console.print(f"[red]{result.get('error', '失败')[:100]}[/red]")
+            # ── 执行工具 ──
+            start_time = time.time()
+            result = execute_tool(tc["name"], args)
+            elapsed = (time.time() - start_time) * 1000
+
+            # ── 显示结果卡片 ──
+            self._show_tool_result_card(tc["name"], args, result, elapsed)
 
             tool_results.append({
                 "role": "tool",
@@ -454,43 +429,30 @@ class CoderCLI:
         if not tool_results:
             return
 
-        # 继续对话：将工具结果发送给 LLM
-        console.print()
-        console.print("[dim]⏳ 处理结果中...[/dim]", end="\r")
-
-        # 构建继续对话的消息
+        # ── 继续对话：发送工具结果给 LLM ──
         continuation_msgs = []
         if assistant_content:
             continuation_msgs.append({
                 "role": "assistant",
                 "content": assistant_content,
-                "tool_calls": [
-                    {
-                        "id": tc["id"],
-                        "type": "function",
-                        "function": {
-                            "name": tc["name"],
-                            "arguments": tc["arguments"],
-                        },
-                    }
-                    for tc in tool_calls if tc["name"]
-                ],
+                "tool_calls": [{
+                    "id": tc["id"], "type": "function",
+                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                } for tc in tool_calls if tc["name"]],
             })
         continuation_msgs.extend(tool_results)
 
         full_response = ""
+        usage_info = {}
         content_started = False
 
         try:
-            for chunk in self.llm.chat_stream(
-                "", self.history + continuation_msgs,
-                tools=TOOL_DEFINITIONS
-            ):
+            for chunk in self.llm.chat_stream("", self.history + continuation_msgs, tools=TOOL_DEFINITIONS):
                 delta = chunk.get("choices", [{}])[0].get("delta", {})
-
+                if "usage" in chunk:
+                    usage_info = chunk["usage"]
                 if "content" in delta and delta["content"]:
                     if not content_started:
-                        console.print(" " * 30, end="\r")
                         console.print()
                         content_started = True
                     content = delta["content"]
@@ -499,20 +461,286 @@ class CoderCLI:
 
             if content_started:
                 console.print()
-
+            if usage_info:
+                self._show_token_usage(usage_info)
             if full_response:
                 self.history.append({"role": "assistant", "content": full_response})
-                # 添加工具调用和结果到历史
                 self.history.extend(continuation_msgs)
 
         except Exception as e:
             console.print(f"\n[red]错误: {e}[/red]")
 
+    def _confirm_tools(self, tool_calls: list) -> bool:
+        """确认工具调用"""
+        for tc in tool_calls:
+            if not tc["name"]:
+                continue
+            icon = TOOL_ICONS.get(tc["name"], "🔧")
+            label = TOOL_LABELS.get(tc["name"], tc["name"])
+            console.print(f"\n[yellow]{icon} {label}[/yellow]")
+            try:
+                args = json.loads(tc["arguments"]) if tc["arguments"] else {}
+                for k, v in args.items():
+                    val = str(v)
+                    if len(val) > 80:
+                        val = val[:77] + "..."
+                    console.print(f"  [dim]{k}:[/dim] {val}")
+            except json.JSONDecodeError:
+                pass
+            console.print("[yellow]执行? [Y/n][/yellow] ", end="")
+            try:
+                confirm = input().strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                confirm = "n"
+            if confirm and confirm not in ("y", "yes"):
+                console.print("[dim]已取消[/dim]")
+                return False
+        return True
+
+    # ─── 工具调用卡片 ───────────────────────────────────────────
+
+    def _show_tool_call_card(self, tool_name: str, args: dict):
+        """显示工具调用卡片"""
+        icon = TOOL_ICONS.get(tool_name, "🔧")
+        label = TOOL_LABELS.get(tool_name, tool_name)
+
+        # 构建参数摘要
+        arg_lines = []
+        for k, v in args.items():
+            val = str(v)
+            if len(val) > 100:
+                val = val[:97] + "..."
+            arg_lines.append(f"  [dim]{k}:[/dim] {val}")
+
+        content = Text()
+        content.append(f"{icon}  ", style="bold")
+        content.append(f"{label}", style="bold #ffaa00")
+        if arg_lines:
+            content.append("\n")
+            for line in arg_lines:
+                content.append(line + "\n")
+
+        panel = Panel(
+            content,
+            border_style="#ffaa00",
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
+        console.print(panel)
+
+    # ─── 工具结果卡片 ───────────────────────────────────────────
+
+    def _show_tool_result_card(self, tool_name: str, args: dict, result: dict, elapsed_ms: float):
+        """根据工具类型显示不同风格的结果卡片"""
+        success = result.get("success", False)
+
+        if tool_name == "read_file":
+            self._show_read_result(result, success, elapsed_ms)
+        elif tool_name == "write_file":
+            self._show_write_result(result, success, elapsed_ms)
+        elif tool_name == "list_dir":
+            self._show_list_result(result, success, elapsed_ms)
+        elif tool_name == "run_shell":
+            self._show_shell_result(result, success, elapsed_ms)
+        elif tool_name == "search_files":
+            self._show_search_result(result, success, elapsed_ms)
+        else:
+            self._show_generic_result(result, success, elapsed_ms)
+
+    def _result_header(self, success: bool, elapsed_ms: float) -> Text:
+        """构建结果卡片头部"""
+        status = "[green]✓[/green]" if success else "[red]✗[/red]"
+        header = Text()
+        header.append(f"{status}  ", style="bold")
+        if elapsed_ms > 1000:
+            header.append(f"({elapsed_ms/1000:.1f}s)", style="dim")
+        else:
+            header.append(f"({elapsed_ms:.0f}ms)", style="dim")
+        return header
+
+    def _show_read_result(self, result: dict, success: bool, elapsed_ms: float):
+        """文件读取结果卡片"""
+        if not success:
+            console.print(f"[red]✗ {result.get('error', '')}[/red]")
+            return
+
+        filepath = result.get("filepath", "")
+        total = result.get("total_lines", 0)
+        content = result.get("content", "")
+
+        header = self._result_header(success, elapsed_ms)
+        header.append(f"  Read [cyan]{filepath}[/cyan]")
+        header.append(f"  ([dim]{total} lines[/dim])")
+
+        panel_content = Text()
+        panel_content.append(header)
+        panel_content.append("\n")
+
+        if content:
+            # 截断过长内容
+            preview = content
+            if len(preview) > 2000:
+                preview = preview[:1997] + "..."
+            # 尝试语法高亮
+            lang = self._guess_lang(filepath)
+            if lang:
+                panel_content.append(Syntax(preview.strip(), lang, theme="monokai", line_numbers=False, background_color="default"))
+            else:
+                panel_content.append(Text(preview.strip(), style="dim"))
+
+        panel = Panel(panel_content, border_style="#4488ff", box=box.ROUNDED, padding=(0, 1))
+        console.print(panel)
+
+    def _show_write_result(self, result: dict, success: bool, elapsed_ms: float):
+        """文件写入结果卡片"""
+        if not success:
+            console.print(f"[red]✗ {result.get('error', '')}[/red]")
+            return
+
+        filepath = result.get("filepath", "")
+        size = result.get("size", 0)
+
+        content = Text()
+        content.append(self._result_header(success, elapsed_ms))
+        content.append(f"  Wrote [cyan]{filepath}[/cyan]")
+        content.append(f"  ([dim]{self._format_size(size)}[/dim])")
+
+        panel = Panel(content, border_style="#00d4aa", box=box.ROUNDED, padding=(0, 1))
+        console.print(panel)
+
+    def _show_list_result(self, result: dict, success: bool, elapsed_ms: float):
+        """目录列表结果卡片"""
+        if not success:
+            console.print(f"[red]✗ {result.get('error', '')}[/red]")
+            return
+
+        dirpath = result.get("dirpath", "")
+        entries = result.get("entries", [])
+        count = result.get("count", 0)
+
+        content = Text()
+        content.append(self._result_header(success, elapsed_ms))
+        content.append(f"  Listed [cyan]{dirpath}[/cyan]")
+        content.append(f"  ([dim]{count} entries[/dim])\n")
+
+        # 分类显示
+        dirs = [e for e in entries if e["type"] == "dir"]
+        files = [e for e in entries if e["type"] == "file"]
+
+        if dirs:
+            content.append("\n[bold]Directories:[/bold]\n")
+            for d in dirs[:20]:
+                content.append(f"  📁 [cyan]{d['name']}[/cyan]/\n")
+            if len(dirs) > 20:
+                content.append(f"  [dim]...and {len(dirs) - 20} more[/dim]\n")
+
+        if files:
+            content.append("\n[bold]Files:[/bold]\n")
+            for f in files[:20]:
+                content.append(f"  📄 {f['name']}  [dim]({self._format_size(f['size'])})[/dim]\n")
+            if len(files) > 20:
+                content.append(f"  [dim]...and {len(files) - 20} more[/dim]\n")
+
+        panel = Panel(content, border_style="#4488ff", box=box.ROUNDED, padding=(0, 1))
+        console.print(panel)
+
+    def _show_shell_result(self, result: dict, success: bool, elapsed_ms: float):
+        """Shell 命令结果卡片"""
+        exit_code = result.get("exit_code", -1)
+        stdout = result.get("stdout", "")
+        stderr = result.get("stderr", "")
+        error = result.get("error", "")
+
+        content = Text()
+        if error:
+            content.append(f"[red]✗ {error}[/red]")
+        else:
+            status_icon = "[green]✓[/green]" if exit_code == 0 else f"[red]✗ exit:{exit_code}[/red]"
+            content.append(f"{status_icon}  ")
+            content.append(f"({elapsed_ms:.0f}ms)", style="dim")
+
+        if stdout:
+            content.append("\n")
+            preview = stdout[:1500]
+            if len(stdout) > 1500:
+                preview = preview[:1497] + "..."
+            content.append(Text(preview.strip(), style="white"))
+
+        if stderr:
+            content.append("\n")
+            content.append(Text(stderr[:500].strip(), style="yellow"))
+
+        border = "#00d4aa" if exit_code == 0 else "#ff4444"
+        panel = Panel(content, border_style=border, box=box.ROUNDED, padding=(0, 1))
+        console.print(panel)
+
+    def _show_search_result(self, result: dict, success: bool, elapsed_ms: float):
+        """搜索结果卡片"""
+        if not success:
+            console.print(f"[red]✗ {result.get('error', '')}[/red]")
+            return
+
+        pattern = result.get("pattern", "")
+        results = result.get("results", [])
+        count = result.get("count", 0)
+
+        content = Text()
+        content.append(self._result_header(success, elapsed_ms))
+        content.append(f"  Grep for [yellow]\"{pattern}\"[/yellow]")
+        content.append(f"  ([dim]{count} matches[/dim])\n")
+
+        for r in results[:30]:
+            # 解析 grep 输出: file:line:content
+            if ":" in r:
+                parts = r.split(":", 2)
+                if len(parts) == 3:
+                    content.append(f"  [cyan]{parts[0]}[/cyan]:[dim]{parts[1]}[/dim]: {parts[2][:100]}\n")
+                else:
+                    content.append(f"  [dim]{r[:120]}[/dim]\n")
+            else:
+                content.append(f"  [dim]{r[:120]}[/dim]\n")
+
+        if len(results) > 30:
+            content.append(f"\n  [dim]...and {len(results) - 30} more results[/dim]")
+
+        panel = Panel(content, border_style="#4488ff", box=box.ROUNDED, padding=(0, 1))
+        console.print(panel)
+
+    def _show_generic_result(self, result: dict, success: bool, elapsed_ms: float):
+        """通用结果卡片"""
+        if success:
+            console.print(f"[green]✓[/green] ({elapsed_ms:.0f}ms) [dim]{json.dumps(result, ensure_ascii=False)[:200]}[/dim]")
+        else:
+            console.print(f"[red]✗ {result.get('error', '')}[/red]")
+
+    # ─── 辅助方法 ───────────────────────────────────────────────
+
+    @staticmethod
+    def _format_size(size: int) -> str:
+        if size >= 1024 * 1024:
+            return f"{size/(1024*1024):.1f}MB"
+        if size >= 1024:
+            return f"{size/1024:.1f}KB"
+        return f"{size}B"
+
+    @staticmethod
+    def _guess_lang(filepath: str) -> Optional[str]:
+        ext = Path(filepath).suffix.lower()
+        mapping = {
+            ".py": "python", ".js": "javascript", ".ts": "typescript",
+            ".go": "go", ".rs": "rust", ".c": "c", ".cpp": "cpp",
+            ".h": "c", ".java": "java", ".sh": "bash", ".json": "json",
+            ".yaml": "yaml", ".yml": "yaml", ".toml": "toml",
+            ".html": "html", ".css": "css", ".sql": "sql",
+            ".md": "markdown", ".xml": "xml", ".rb": "ruby",
+            ".php": "php", ".swift": "swift", ".kt": "kotlin",
+        }
+        return mapping.get(ext)
+
 
 # ─── 入口 ──────────────────────────────────────────────────────
 
 def main():
-    """主入口"""
     try:
         cli = CoderCLI()
         cli.start()
