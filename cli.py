@@ -34,8 +34,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.formatted_text import HTML
 from prompt_toolkit.shortcuts import clear as pt_clear
 
-import config as cfg_module
-from config import load_config, save_config, update_model_config, Config
+from config import load_config, save_config, update_model_config, Config, get_config_dir, get_sessions_dir
 from llm import LLMClient
 from tools import TOOL_DEFINITIONS, execute_tool
 from commands import COMMANDS
@@ -142,7 +141,7 @@ class CoderCLI:
         self.total_input_tokens = 0
         self.total_output_tokens = 0
 
-        prompt_history_file = cfg_module.CONFIG_DIR / ".input_history"
+        prompt_history_file = get_config_dir() / ".input_history"
         prompt_history_file.parent.mkdir(parents=True, exist_ok=True)
         prompt_history_file.touch(exist_ok=True)
 

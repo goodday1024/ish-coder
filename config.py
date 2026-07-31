@@ -6,25 +6,62 @@ iSH-Coder 配置管理模块
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
 from typing import Optional
 
 
-def _get_config_dir() -> Path:
-    """获取配置目录，处理 iSH 特殊环境"""
-    home = Path.home()
-    if not home.exists() or str(home) == "/":
-        # iSH 中可能 home 目录异常，回退到当前目录
-        home = Path(os.getcwd())
-    return home / ".ish-coder"
+# ─── 配置路径 ──────────────────────────────────────────────────
+
+def _find_config_dir() -> Path:
+    """找到可写的配置目录"""
+    candidates = []
+
+    # 1. 优先 HOME
+    home = os.environ.get("HOME", "")
+    if home:
+        candidates.append(Path(home) / ".ish-coder")
+
+    # 2. 当前目录
+    candidates.append(Path(os.getcwd()) / ".ish-coder")
+
+    # 3. /tmp 回退
+    candidates.append(Path("/tmp") / ".ish-coder")
+
+    for d in candidates:
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            # 测试是否可写
+            test_file = d / ".write_test"
+            test_file.write_text("ok")
+            test_file.unlink()
+            return d
+        except Exception:
+            continue
+
+    # 最后的回退
+    return Path(os.getcwd()) / ".ish-coder"
 
 
-CONFIG_DIR = _get_config_dir()
-CONFIG_FILE = CONFIG_DIR / "config.json"
-SESSIONS_DIR = CONFIG_DIR / "sessions"
+def get_config_dir() -> Path:
+    return _config_dir
 
+
+def get_config_file() -> Path:
+    return _config_dir / "config.json"
+
+
+def get_sessions_dir() -> Path:
+    return _config_dir / "sessions"
+
+
+# 模块加载时确定目录
+_config_dir = _find_config_dir()
+_config_dir.mkdir(parents=True, exist_ok=True)
+(get_sessions_dir()).mkdir(parents=True, exist_ok=True)
+
+
+# ─── 数据类 ────────────────────────────────────────────────────
 
 @dataclass
 class ModelConfig:
@@ -59,71 +96,61 @@ class Config:
     version: str = "1.1.0"
 
 
-def ensure_config_dir():
-    """确保配置目录存在"""
-    global CONFIG_DIR, CONFIG_FILE, SESSIONS_DIR
-    try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-    except PermissionError:
-        # 如果 home 目录不可写，回退到当前目录
-        fallback = Path(os.getcwd()) / ".ish-coder"
-        CONFIG_DIR = fallback
-        CONFIG_FILE = fallback / "config.json"
-        SESSIONS_DIR = fallback / "sessions"
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-
+# ─── 加载 / 保存 ──────────────────────────────────────────────
 
 def load_config() -> Config:
     """加载配置"""
-    ensure_config_dir()
-    if CONFIG_FILE.exists():
+    config_file = get_config_file()
+
+    if not config_file.exists():
+        return Config()
+
+    try:
+        text = config_file.read_text(encoding="utf-8")
+        if not text.strip():
+            return Config()
+
+        data = json.loads(text)
+        model_data = data.get("model", {})
+        prefs_data = data.get("preferences", {})
+
+        model_fields = {f.name for f in ModelConfig.__dataclass_fields__.values()}
+        prefs_fields = {f.name for f in Preferences.__dataclass_fields__.values()}
+
+        model = ModelConfig(**{k: v for k, v in model_data.items() if k in model_fields})
+        prefs = Preferences(**{k: v for k, v in prefs_data.items() if k in prefs_fields})
+        return Config(model=model, preferences=prefs, version=data.get("version", "1.1.0"))
+
+    except json.JSONDecodeError as e:
+        print(f"[!] 配置文件 JSON 损坏: {e}", file=sys.stderr)
+        # 备份损坏的文件
         try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            model_data = data.get("model", {})
-            prefs_data = data.get("preferences", {})
-            # 只传递 dataclass 中实际存在的字段
-            model_fields = {f.name for f in ModelConfig.__dataclass_fields__.values()}
-            prefs_fields = {f.name for f in Preferences.__dataclass_fields__.values()}
-            model = ModelConfig(**{k: v for k, v in model_data.items() if k in model_fields})
-            prefs = Preferences(**{k: v for k, v in prefs_data.items() if k in prefs_fields})
-            return Config(model=model, preferences=prefs, version=data.get("version", "1.1.0"))
-        except (json.JSONDecodeError, KeyError, TypeError) as e:
-            print(f"[!] 配置文件损坏，使用默认配置: {e}", file=sys.stderr)
-        except OSError as e:
-            print(f"[!] 无法读取配置文件: {e}", file=sys.stderr)
-    return Config()
+            config_file.rename(config_file.with_suffix(".json.bak"))
+        except Exception:
+            pass
+        return Config()
+    except (TypeError, KeyError) as e:
+        print(f"[!] 配置文件字段错误: {e}", file=sys.stderr)
+        return Config()
+    except OSError as e:
+        print(f"[!] 无法读取配置文件 ({config_file}): {e}", file=sys.stderr)
+        return Config()
 
 
 def save_config(config: Config):
-    """保存配置（原子写入）"""
-    ensure_config_dir()
+    """保存配置"""
+    config_file = get_config_file()
     data = {
         "model": asdict(config.model),
         "preferences": asdict(config.preferences),
         "version": config.version,
     }
     json_str = json.dumps(data, indent=2, ensure_ascii=False)
+
     try:
-        # 原子写入：先写临时文件，再 rename
-        fd, tmp_path = tempfile.mkstemp(dir=str(CONFIG_DIR), suffix=".json")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(json_str)
-            os.replace(tmp_path, str(CONFIG_FILE))
-        except Exception:
-            os.unlink(tmp_path)
-            raise
+        config_file.write_text(json_str, encoding="utf-8")
     except OSError as e:
-        print(f"[!] 无法保存配置文件: {e}", file=sys.stderr)
-        # 尝试直接写入
-        try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                f.write(json_str)
-        except OSError:
-            pass
+        print(f"[!] 无法保存配置 ({config_file}): {e}", file=sys.stderr)
 
 
 def update_model_config(**kwargs) -> Config:
@@ -146,7 +173,26 @@ def update_preferences(**kwargs) -> Config:
     return config
 
 
-# 预设模型配置
+# ─── 诊断 ──────────────────────────────────────────────────────
+
+def diagnose():
+    """打印诊断信息"""
+    print(f"配置目录: {_config_dir}")
+    print(f"配置文件: {get_config_file()}")
+    print(f"会话目录: {get_sessions_dir()}")
+    print(f"HOME: {os.environ.get('HOME', '(未设置)')}")
+    print(f"PWD:  {os.getcwd()}")
+    print(f"配置目录存在: {_config_dir.exists()}")
+    print(f"配置目录可写: {os.access(str(_config_dir), os.W_OK)}")
+
+    config = load_config()
+    print(f"当前模型: {config.model.provider}/{config.model.model}")
+    print(f"API Key:  {'已设置' if config.model.api_key else '未设置'}")
+    print(f"API Base: {config.model.api_base}")
+
+
+# ─── 预设模型配置 ──────────────────────────────────────────────
+
 PRESET_MODELS = {
     "openai": {
         "gpt-4o": {"api_base": "https://api.openai.com/v1", "model": "gpt-4o"},

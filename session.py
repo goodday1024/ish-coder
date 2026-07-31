@@ -8,20 +8,19 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-import config as cfg_module
-from config import Config
+from config import Config, get_sessions_dir
 
 
 class SessionManager:
     """管理对话会话的保存和加载"""
 
     def __init__(self):
-        self._sessions_dir = cfg_module.SESSIONS_DIR
+        self._sessions_dir = get_sessions_dir()
         self._sessions_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def sessions_dir(self) -> Path:
-        return cfg_module.SESSIONS_DIR
+        return get_sessions_dir()
 
     def _session_path(self, session_id: str) -> Path:
         return self.sessions_dir / f"{session_id}.json"
@@ -93,7 +92,7 @@ class SessionManager:
 def list_sessions() -> list:
     """列出所有已保存的会话"""
     sessions = []
-    sessions_dir = cfg_module.SESSIONS_DIR
+    sessions_dir = get_sessions_dir()
     if not sessions_dir.exists():
         return sessions
     for path in sorted(sessions_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
