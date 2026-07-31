@@ -23,13 +23,29 @@ fi
 PYTHON_VERSION=$(python3 --version 2>&1 | awk '{print $2}')
 echo "[✓] Python $PYTHON_VERSION"
 
+# 国内 pip 镜像源
+PIP_MIRROR="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
+PIP_MIRROR_FALLBACK="https://mirrors.aliyun.com/pypi/simple"
+
 # 安装依赖
 echo "[*] 检查依赖..."
 if [ ! -f ".deps_installed" ]; then
-    echo "[*] 安装依赖 (首次运行)..."
-    pip3 install -r requirements.txt --break-system-packages 2>/dev/null || \
-    pip3 install -r requirements.txt --user 2>/dev/null || \
-    pip3 install -r requirements.txt
+    echo "[*] 安装依赖 (首次运行，使用清华镜像源)..."
+    pip3 install -r requirements.txt \
+        -i "$PIP_MIRROR" \
+        --trusted-host mirrors.tuna.tsinghua.edu.cn \
+        --break-system-packages 2>/dev/null || \
+    pip3 install -r requirements.txt \
+        -i "$PIP_MIRROR_FALLBACK" \
+        --trusted-host mirrors.aliyun.com \
+        --break-system-packages 2>/dev/null || \
+    pip3 install -r requirements.txt \
+        -i "$PIP_MIRROR" \
+        --trusted-host mirrors.tuna.tsinghua.edu.cn \
+        --user 2>/dev/null || \
+    pip3 install -r requirements.txt \
+        -i "$PIP_MIRROR" \
+        --trusted-host mirrors.tuna.tsinghua.edu.cn
     touch .deps_installed
     echo "[✓] 依赖安装完成"
 else
